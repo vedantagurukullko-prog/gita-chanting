@@ -503,7 +503,7 @@
     // =========================================================================
     const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxWT8jD0ljTSo4BhRAWaDNX-DkefGTVCREwGCgdPqsBs9VKciKAdi-v6gpJ0QY-9Vyj/exec";
     const DEFAULT_GEMINI_API_KEY = "";
-    const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"];
+    const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
 
     // =========================================================================
     // 2. ALL 18 BHAGAVAD GITA CHAPTERS DIRECTORY METADATA
@@ -783,12 +783,41 @@
     // =========================================================================
     // 7. GEMINI API CALLER (Apps Script Proxy OR Direct Personal Key)
     // =========================================================================
-    async function callGemini(parts, expectJson = true) {
+    function sleepMs(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    function isNonRetryableAiError(msg) {
+      const m = String(msg || "").toLowerCase();
+      return (
+        m.includes("server_gemini_api_key") ||
+        m.includes("api key not valid") ||
+        m.includes("invalid api key") ||
+        m.includes("सेटिंग्स (⚙️) में जाकर")
+      );
+    }
+
+    async function fetchWithTimeout(url, options, timeoutMs = 35000) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        return await fetch(url, controller ? { ...options, signal: controller.signal } : options);
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          throw new Error("AI सर्वर से समय पर उत्तर नहीं मिला (Timeout)");
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    async function callGeminiOnce(parts, expectJson) {
       const cleanKey = (state.geminiApiKey || "").trim();
       const proxyUrl = (state.appsScriptUrl || "").trim();
 
       if (!cleanKey && proxyUrl) {
-        const resp = await fetch(proxyUrl, {
+        const resp = await fetchWithTimeout(proxyUrl, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify({
@@ -797,12 +826,16 @@
             parts,
             expectJson
           })
-        });
+        }, 35000);
         const data = await resp.json().catch(() => ({}));
         if (data && data.status === "ok" && data.text) {
-          return { text: data.text, model: data.model || "server-ai" };
+          const text = String(data.text);
+          if (expectJson) {
+            JSON.parse(text.replace(/```json|```/g, "").trim());
+          }
+          return { text, model: data.model || "server-ai" };
         }
-        throw new Error(data && data.message ? data.message : "Apps Script सर्वर पर Gemini API Key सेट नहीं है।");
+        throw new Error(data && data.message ? data.message : "AI सर्वर से उत्तर नहीं मिला।");
       }
 
       if (!cleanKey) {
@@ -815,19 +848,46 @@
         const body = { contents: [{ parts }] };
         if (expectJson) body.generationConfig = { responseMimeType: "application/json" };
 
-        const resp = await fetch(url, {
+        const resp = await fetchWithTimeout(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
-        });
+        }, 35000);
         const data = await resp.json().catch(() => ({}));
         if (resp.ok) {
           const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-          if (text) return { text, model };
+          if (text) {
+            if (expectJson) {
+              JSON.parse(text.replace(/```json|```/g, "").trim());
+            }
+            return { text, model };
+          }
         }
         lastErr = data.error?.message || `HTTP ${resp.status}`;
       }
       throw new Error(lastErr);
+    }
+
+    async function callGemini(parts, expectJson = true, onRetry = null) {
+      const MAX_ATTEMPTS = 3;
+      const RETRY_DELAYS = [1500, 2500];
+      let lastErr = new Error("AI से उत्तर नहीं मिला");
+
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        try {
+          return await callGeminiOnce(parts, expectJson);
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err || "AI से उत्तर नहीं मिला"));
+          if (attempt >= MAX_ATTEMPTS || isNonRetryableAiError(lastErr.message)) {
+            throw lastErr;
+          }
+          if (typeof onRetry === "function") {
+            onRetry(attempt + 1, MAX_ATTEMPTS, lastErr.message);
+          }
+          await sleepMs(RETRY_DELAYS[attempt - 1] || 2000);
+        }
+      }
+      throw lastErr;
     }
 
     // =========================================================================
@@ -999,7 +1059,7 @@
         <div class="bg-white rounded-2xl border border-amber-200 p-4 shadow-xs space-y-2 fade-in">
           <div class="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#9A3412]">
             <i data-lucide="headphones" class="w-4 h-4 animate-bounce"></i>
-            <span>AI आचार्य आपकी संस्कृत आवाज़ सुनकर उच्चारण की जाँच कर रहे हैं...</span>
+            <span id="aiCheckingStatusText">AI आचार्य आपकी संस्कृत आवाज़ सुनकर उच्चारण की जाँच कर रहे हैं...</span>
           </div>
           ${audioUrl ? `<audio controls src="${audioUrl}" class="h-8 w-full max-w-xs"></audio>` : ""}
         </div>
@@ -1064,7 +1124,12 @@ Return ONLY valid JSON (no markdown fences):
         const { text } = await callGemini([
           { text: prompt },
           { inlineData: { mimeType: converted.mimeType, data: base64 } }
-        ], true);
+        ], true, (nextAttempt, maxAttempts) => {
+          const statusEl = document.getElementById("aiCheckingStatusText");
+          if (statusEl) {
+            statusEl.textContent = `AI से उत्तर नहीं मिला — स्वतः पुनः प्रयास (${nextAttempt}/${maxAttempts}) किया जा रहा है...`;
+          }
+        });
 
         const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
         renderEvaluationCard(shloka, parsed, audioUrl, recId, true);
@@ -1932,7 +1997,9 @@ Return ONLY valid JSON (no markdown fences):
       els.settingsTestStatus.className = "p-2.5 rounded-lg text-xs font-semibold border bg-stone-50 border-stone-200 text-stone-700";
       els.settingsTestStatus.textContent = "⏳ AI कनेक्शन की जाँच हो रही है...";
       try {
-        const res = await callGemini([{ text: "Reply OK" }], false);
+        const res = await callGemini([{ text: "Reply OK" }], false, (nextAttempt, maxAttempts) => {
+          els.settingsTestStatus.textContent = `🔄 AI से उत्तर नहीं मिला — स्वतः पुनः प्रयास (${nextAttempt}/${maxAttempts})...`;
+        });
         els.settingsTestStatus.className = "p-2.5 rounded-lg text-xs font-bold border bg-emerald-50 border-emerald-200 text-emerald-800";
         els.settingsTestStatus.textContent = `✅ कनेक्शन सफल! (सक्रिय मॉडल: ${res.model})`;
       } catch (err) {
